@@ -1,20 +1,37 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# AItalk
 
-# Run and deploy your AI Studio app
+LinguaFlow 是一个移动端优先的英语学习项目，使用 React、TypeScript 和 Vite。适合利用上班间隙背词，支持新词卡片、到期复习、个人词本和本机跟读。
 
-This contains everything you need to run your app locally.
+## 本地启动
 
-View your app in AI Studio: https://ai.studio/apps/drive/1KqRyhNLV4HF22MM-f4MbuiIJx7ltM4yT
+建议使用 Node.js 24，仓库中的 `.nvmrc` 记录了这个版本。首次运行时执行以下命令。
 
-## Run Locally
+```powershell
+npm ci
+npm run dev
+```
 
-**Prerequisites:**  Node.js
+打开终端显示的本地地址即可学习，无需环境变量。默认每组 5 词，设置可选 3、5、10 词。背词默认静音，点喇叭才朗读。每次翻面和自评后都会保存，切换词书后还可以回到原处。
 
+词书由网站按需提供，个人进度只存在当前浏览器。换设备或清理数据前，在「学习设置 → 备份与恢复」导出文件。不同域名、协议和端口的记录互不相通。详见[词库与个人数据说明](docs/PROJECT.md)。
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+**AI 功能暂时停用。** 本地开发和生产构建均已关闭 Gemini、DeepSeek 密钥注入。请勿将密钥填入前端环境变量或提交到仓库。新版以翻卡自评完成复习，跟读提供示范音和录音回放。旧版 AI 填空、对话和评分暂未接入。
+
+## 常用命令
+
+| 命令 | 用途 |
+| --- | --- |
+| `npm run dev` | 启动本地开发服务器 |
+| `npm run typecheck` | 检查 TypeScript 类型 |
+| `npm run build` | 构建生产文件到 `dist/` |
+| `npm run check` | 检查类型、生产构建、密钥注入、词库、复习、续学和备份 |
+| `npm run preview` | 预览构建结果 |
+
+## 开发资料
+
+- [项目现状与重构关注点](docs/PROJECT.md)
+- [重构前评估与两份专项报告](docs/reviews/README.md)
+- [轻量开发流程](docs/WORKFLOW.md)
+- [任务记录](tasks/)
+
+开发环境的基线验证是 `npm run check`。麦克风、语音合成和触控布局仍需在目标设备上单独验证。
