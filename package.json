@@ -1,13 +1,14 @@
 {
   "name": "aitalk",
   "private": true,
-  "version": "0.0.0",
+  "version": "3.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "audit:decks": "npm run build && node scripts/check-study.mjs --audit",
     "check": "npm run typecheck && node scripts/check-build.mjs && node scripts/check-study.mjs"
   },
   "engines": {

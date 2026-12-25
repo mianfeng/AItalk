@@ -8,73 +8,264 @@ const server = await createServer({
 });
 const originalFetch = globalThis.fetch;
 try {
-  const { begin, cards, dayKey, dueKeys, emptyPlan, rate, sizes, switchBook } =
-    await server.ssrLoadModule('/services/pocketStudy.ts');
-  const { activate, serialize, parseBackup } = await server.ssrLoadModule('/services/studyStorage.ts');
+  const {
+    active,
+    begin,
+    cards,
+    dayKey,
+    dueKeys,
+    emptyPlan,
+    rate,
+    sizes,
+    switchBook,
+    remaining,
+    mixedRemaining,
+    resume,
+    restoreKnown,
+    restToday,
+    updateBatch,
+  } = await server.ssrLoadModule('/services/pocketStudy.ts');
+  const { activate, serialize, parseBackup, refreshCards } =
+    await server.ssrLoadModule('/services/studyStorage.ts');
   const files = await readdir('dist/decks');
-  const keys = new Set();
-  const readPage = async (url) => {
-    assert.match(url, /^decks\/(slang|academic)-[0-9a-f]{12}\.json$/);
-    return readFile('dist/' + url, 'utf8');
-  };
+  const all = new Map();
   for (const file of files) {
-    const page = JSON.parse(await readPage('decks/' + file));
-    assert.ok(page.length && page.length <= 50);
-    for (const [key, item] of page) {
-      assert.ok(item.text.trim() && item.meaning.trim(), key);
-      assert.ok(!keys.has(key), key);
-      keys.add(key);
+    const entries = JSON.parse(await readFile('dist/decks/' + file, 'utf8'));
+    assert.ok(entries.length && entries.length <= 50);
+    for (const [key, c] of entries) {
+      assert.ok(!all.has(key) && key.startsWith(c.deck + '/'), key);
+      assert.ok(c.ipa && c.example.trim() && c.text.trim() && /[\u4e00-\u9fff]/.test(c.meaning), key);
+      if (c.deck === 'slang')
+        assert.ok(
+          c.context &&
+            c.translation &&
+            /[\u4e00-\u9fff]/.test(c.translation) &&
+            !/[\u4e00-\u9fff]/.test(c.example),
+          key,
+        );
+      assert.ok(/^\/[^/]+\/$/.test(c.ipa) && !/[\u4e00-\u9fff]/.test(c.text), key);
+      assert.ok(!/(这里的|指的是|[，,:：/（【+])$/.test(c.meaning.trim()), key);
+      if (c.deck === 'slang') {
+        assert.equal(
+          (c.meaning.match(/[（【]/g) || []).length,
+          (c.meaning.match(/[）】]/g) || []).length,
+          key,
+        );
+        if (c.expression) assert.ok(['工作沟通', '日常交流', '熟人聊天'].includes(c.context));
+      }
+      all.set(key, c);
     }
   }
-  assert.equal(keys.size, sizes.academic + sizes.slang);
-  for (const text of ['such a steal', 'on a roll', 'take a cue from']) assert.ok(keys.has('slang/' + text));
-
-  let requests = 0;
+  assert.equal(all.size, 4600);
+  const inventory = [...all].map(([key, c]) => ({
+    key,
+    text: c.text,
+    stage: c.pending
+      ? '暂缓'
+      : c.checked
+        ? '混合已复核'
+        : c.translation
+          ? '已配双语例句'
+          : '已自动筛查 · 待逐义复核',
+    mixed: c.checked && (c.deck === 'academic' || c.expression),
+    context: c.context,
+    meaning: c.meaning,
+    example: c.example,
+  }));
+  assert.ok(inventory.filter((c) => c.key.startsWith('academic/') && c.stage === '混合已复核').length >= 260);
+  if (process.argv.includes('--audit')) {
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile('deck-audit.local', JSON.stringify(inventory, null, 2));
+    console.log(
+      'Inventory: deck-audit.local',
+      Object.fromEntries(
+        [...new Set(inventory.map((c) => c.stage))].map((stage) => [
+          stage,
+          inventory.filter((c) => c.stage === stage).length,
+        ]),
+      ),
+    );
+  }
+  assert.equal(all.size, sizes.academic + sizes.slang);
+  for (const text of ['such a steal', 'on a roll', 'take a cue from']) assert.ok(all.has('slang/' + text));
+  assert.equal(all.get('academic/coorperative').text, 'cooperative');
+  assert.equal(all.get('slang/时刻+sharp').text, 'at nine sharp');
+  assert.ok(all.get('slang/elevator pitch').example);
+  const t = +new Date(2026, 11, 26, 23, 57),
+    day = dayKey(new Date(t));
+  let offline = true;
   globalThis.fetch = async (url) => {
-    requests++;
-    return new Response(await readPage(url));
+    assert.match(url, /^(decks\/(slang|academic)-|updates\/)[0-9a-f]{12}\.json$/);
+    if (offline && url.includes('slang')) throw Error('offline');
+    return new Response(await readFile('dist/' + url, 'utf8'));
   };
-  const t = new Date(2026, 11, 25, 23, 57).getTime();
+  const reveal = (p, time = t) => updateBatch(p, active(p), { revealed: true, at: time });
+  const answer = (p, r, time = t) => rate(reveal(p, time), r, time).plan;
+  const round = (p) => activate(parseBackup(serialize(p)));
+  await assert.rejects(() => begin(emptyPlan, 'mixed', t), /offline/);
+  assert.equal(cards.size, 0);
+  offline = false;
+  let full = { ...emptyPlan, size: 10 };
+  const pool = inventory.filter((c) => c.mixed);
+  assert.equal(pool.length, sizes.mixed);
+  assert.equal(mixedRemaining(full), 325);
+  assert.equal(new Set(pool.map((c) => c.text.toLowerCase())).size, pool.length);
+  while (full.cursor < pool.length) {
+    const prev = full.cursor;
+    full = await begin(full, 'mixed', t);
+    assert.ok(active(full));
+    assert.equal(mixedRemaining(full), pool.length - prev);
+    while (active(full)) {
+      const b = active(full);
+      const c = cards.get(b.keys[b.index]);
+      assert.ok(c.checked && c.translation && !c.pending);
+      assert.equal(!!c.expression, full.cursor % 5 === 2);
+      full = answer(full, 'good');
+    }
+    full = round(full);
+  }
+  assert.equal(mixedRemaining(full), 0);
+  assert.equal(await begin(full, 'mixed', t), full);
+  assert.equal(full.days[day].learned, 325);
+  cards.clear();
+  for (const size of [3, 5, 10]) {
+    let p = { ...emptyPlan, size };
+    const words = [];
+    while (p.cursor < 10) {
+      p = await begin(p, 'mixed', t);
+      assert.equal(active(p).keys.length, Math.min(10 - p.cursor, size));
+      words.push(...active(p).keys.map((k) => cards.get(k).text));
+      while (active(p)) p = round(answer(p, 'good'));
+    }
+    assert.deepEqual(words, [
+      'clarify',
+      'proposal',
+      'good call',
+      'efficient',
+      'priority',
+      'confirm',
+      'feedback',
+      'circle back',
+      'alternative',
+      'approach',
+    ]);
+    assert.equal(p.days[day].learned, 10);
+    assert.equal(dueKeys(p, t + 86400000 - 1).length, 0);
+    assert.equal(dueKeys(p, t + 86400000).length, 10);
+  }
+  let p = await begin({ ...emptyPlan, size: 3 }, 'mixed', t);
+  const [a, b, c] = active(p).keys;
+  const skip = rate(p, 'known', t).plan;
+  assert.equal(skip.days[day].learned, 0);
+  assert.equal(dueKeys(round(skip), t + 864000000).length, 0);
+  assert.deepEqual(dueKeys(restoreKnown(skip, a, t), t), [a]);
+  assert.equal(rate(p, 'good', t).plan, p);
+  const shown = round(reveal(p));
+  assert.ok(active(resume(shown, active(shown), t + 30000)).revealed);
+  assert.ok(!active(resume(shown, active(shown), t + 300000)).revealed);
+  p = answer(answer(answer(p, 'again'), 'hard'), 'again');
+  assert.equal(p.days[day].learned, 3);
+  const snap = serialize(p);
+  let q = await begin(p, 'practice', t, [a, b, c]);
+  q = round(answer(q, 'next'));
+  assert.equal(active(q).index, 1);
+  q = answer(answer(q, 'next'), 'next');
+  assert.equal(serialize(q), snap);
+  assert.deepEqual(dueKeys(p, t + 599999), []);
+  assert.deepEqual(dueKeys(p, t + 600000), [a, c]);
+  assert.deepEqual(dueKeys(p, t + 14400000), [a, c, b]);
+  q = await begin(p, 'mixed', t);
+  const open = active(q);
+  q = await begin(switchBook(q, 'slang'), 'slang', t);
+  assert.ok(active(q).keys.every((k) => k.startsWith('slang/') && k !== c));
+  q = await begin(switchBook(q, 'academic'), 'academic', t);
+  assert.ok(active(q).keys.every((k) => !open.keys.includes(k)));
+  q = round(switchBook(q, 'mixed'));
+  assert.deepEqual(active(q), open);
   const later = t + 600000;
-  const first = await begin(emptyPlan, false, t);
-  assert.equal(requests, 1);
-  assert.equal(first.batch.keys.length, 5);
-  const reveal = (p) => ({ ...p, batch: { ...p.batch, revealed: true } });
-  const [word, next] = first.batch.keys;
-  const after = rate({ ...reveal(first), stars: [word] }, false, t);
-  assert.equal(rate(after, true, t), after);
-  assert.equal(after.days[dayKey(new Date(t))].learned, 1);
-  const saved = serialize(after);
-  const restored = activate(parseBackup(saved));
-  assert.deepEqual(JSON.parse(serialize(restored)), JSON.parse(saved));
-  assert.equal(restored.batch.keys[restored.batch.index], next);
-  assert.equal(cards.size, 5);
-  assert.equal(dueKeys(restored, later - 1).length, 0);
-  const review = await begin(restored, true, later);
-  assert.deepEqual(review.batch.keys, [word]);
-  const done = rate(reveal(review), true, later);
-  assert.equal(done.days[dayKey(new Date(later))].reviewed, 1);
-  assert.deepEqual(done.batch, after.batch);
-  assert.equal(requests, 1);
-  assert.equal(dueKeys(done, later).length, 0);
+  q = await begin(q, 'review', later);
+  q = answer(answer(q, 'again', later), 'good', later);
+  assert.deepEqual(active(q), open);
+  q = answer(await begin(q, 'review', later + 600000), 'good', later + 600000);
+  assert.deepEqual(q.days[dayKey(new Date(later))], {
+    learned: 0,
+    reviewed: 3,
+    first: { [a]: false, [c]: true },
+  });
+  assert.equal(remaining({ ...q, size: 10 }, t), 7);
+  assert.equal(restToday({ ...q, rest: day }, later), false);
+  const historic = activate(
+    parseBackup(
+      JSON.stringify({
+        version: 1,
+        vocabList: [
+          {
+            id: 'local-slang-17',
+            text: 'such',
+            pronunciation: '/sʌtʃ ə stiːl/',
+            translation: '（口语）超级划算；捡漏；超便宜的好价格 “太便宜了，简直跟‘偷’一样”',
+            example: 'No example provided.',
+            saved: true,
+            nextReviewAt: 333,
+          },
+        ],
+        dailyStats: { date: day },
+      }),
+    ),
+  );
+  assert.ok(await refreshCards());
+  assert.equal(cards.get('slang/such').text, 'such a steal');
+  assert.equal(historic.records['slang/such'].due, 333);
   const old = parseBackup(
     JSON.stringify({
       version: 1,
-      vocabList: [{ text: 'Legacy', translation: '遗产', saved: true, addedAt: 1, nextReviewAt: 2 }],
-      dailyStats: { date: 'Fri Dec 25 2026', itemsLearned: 2, itemsReviewed: 1 },
+      vocabList: [
+        { text: 'Legacy', translation: '遗产', saved: true, addedAt: 1, nextReviewAt: 2, id: 'manual-1' },
+      ],
+      dailyStats: { date: day, itemsLearned: 2, itemsReviewed: 1 },
     }),
   );
-  assert.equal(old.items[0][1].text, 'Legacy');
-  assert.equal(old.plan.days['Fri Dec 25 2026'].learned, 2);
-  assert.throws(() => parseBackup('{"version":2,"plan":{}}'));
-  assert.throws(() => parseBackup(JSON.stringify({ ...JSON.parse(saved), items: [] })));
-  assert.equal(serialize(restored), saved);
-  const slang = await begin(switchBook(restored, 'slang'), false, later);
-  assert.equal(requests, 2);
-  const back = switchBook(activate(parseBackup(serialize(slang))), 'academic');
-  assert.deepEqual(back.batch, restored.batch);
-  assert.deepEqual(back.otherBook, slang.batch);
-  console.log('Study checks passed:', keys.size, 'unique cards in', files.length, 'pages.');
+  assert.equal(old.items[0][1].manual, true);
+  assert.equal(old.plan.days[day].learned, 2);
+  const k = 'slang/friendzone';
+  const before = { text: 'friendzone', ipa: '/ˈfrɛnd.zoʊn/', meaning: 'n. /', deck: 'slang' };
+  const data = {
+    version: 2,
+    items: [
+      [k, before],
+      [a, all.get(a)],
+    ],
+    plan: {
+      deck: 'academic',
+      size: 3,
+      stars: [k],
+      records: { [k]: { level: 2, due: 123, seen: 8 } },
+      days: {},
+      batch: { index: 0, revealed: false, keys: [a], review: false },
+    },
+  };
+  q = activate(parseBackup(JSON.stringify(data)));
+  assert.equal(q.goal, 6);
+  assert.equal(active(q).keys[0], a);
+  assert.ok(await refreshCards());
+  assert.equal(cards.get(k).text, 'friend zone');
+  assert.deepEqual(round(q).records[k], data.plan.records[k]);
+  assert.ok(q.stars.includes(k));
+  before.meaning = '个人笔记';
+  activate(parseBackup(JSON.stringify(data)));
+  await refreshCards();
+  assert.equal(cards.get(k).meaning, '个人笔记');
+  assert.throws(() => parseBackup(JSON.stringify({ ...data, items: [] })));
+  assert.throws(() => parseBackup(JSON.stringify({ version: 3, plan: {} })));
+  console.log(
+    'Study checks passed:',
+    all.size,
+    'cards in',
+    files.length,
+    'pages,',
+    sizes.mixed,
+    'mix candidates. Daily targets, resumption, reviews, practice, migration and backups OK.',
+  );
 } finally {
   globalThis.fetch = originalFetch;
   await server.close();

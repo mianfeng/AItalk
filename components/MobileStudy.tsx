@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Speaking from './Speaking';
 import { Backup } from './Backup';
-import { readPlan, serialize } from '../services/studyStorage';
+import { readPlan, serialize, refreshCards } from '../services/studyStorage';
 import {
   ArrowLeft,
   ArrowRight,
@@ -33,7 +33,23 @@ import {
   sizes,
   storageKey,
   switchBook,
-  type Deck,
+  active,
+  updateBatch,
+  resume,
+  remaining,
+  mixedRemaining,
+  restToday,
+  labels,
+  intervals,
+  isFresh,
+  isWeak,
+  modes,
+  restoreKnown,
+  normalize,
+  type Batch,
+  type Mode,
+  type Kind,
+  type Rating,
   type Plan,
 } from '../services/pocketStudy';
 import './mobile-study.css';
@@ -54,6 +70,7 @@ function Week({ plan, date }: { plan: Plan; date: Date }) {
   const start = (date.getDay() + 6) % 7;
   const [day, setDay] = useState('');
   const totals = plan.days[day];
+  const attempts = Object.values(totals?.first || {});
   return (
     <>
       <div className="week" aria-label="本周学习记录">
@@ -79,7 +96,13 @@ function Week({ plan, date }: { plan: Plan; date: Date }) {
       </div>
       {day && (
         <p className="day-info">
-          {dateText(new Date(day))} · 新学 {totals?.learned ?? 0} 词 · 复习 {totals?.reviewed ?? 0} 词
+          {dateText(new Date(day))} · 新学 {totals?.learned ?? 0} 词 · 复习 {totals?.reviewed ?? 0} 次{' '}
+          {attempts.length > 0 && (
+            <span>
+              {' '}
+              · 首次就认识 {attempts.filter(Boolean).length}/{attempts.length} 词
+            </span>
+          )}
           {totals?.speaking ? ' · 已跟读' : ''}
         </p>
       )}
@@ -89,14 +112,24 @@ function Week({ plan, date }: { plan: Plan; date: Date }) {
 
 function load() {
   try {
-    return { plan: readPlan(), locked: false };
+    return { plan: readPlan(), locked: false, raw: localStorage.getItem(storageKey) };
   } catch {
-    return { plan: emptyPlan, locked: true };
+    return { plan: emptyPlan, locked: true, raw: null };
   }
 }
 
 export default function MobileStudy() {
   const [initial, setInitial] = useState(load);
+  const persisted = useRef(initial.raw);
+  const [stale, setStale] = useState(false);
+  useEffect(() => {
+    const changed = (e: StorageEvent) => {
+      if (e.key === storageKey || e.key === null)
+        setStale(localStorage.getItem(storageKey) !== persisted.current);
+    };
+    window.addEventListener('storage', changed);
+    return () => window.removeEventListener('storage', changed);
+  }, []);
   const [dark, setDark] = useState(() => document.documentElement.dataset.theme === 'dark');
   function toggleTheme() {
     const theme = dark ? 'light' : 'dark';
@@ -129,23 +162,106 @@ export default function MobileStudy() {
   const [date, setDate] = useState(() => new Date());
   const [message, setMessage] = useState('');
   const [failed, setFailed] = useState(false);
-  const [finished, setFinished] = useState({ size: 0, review: false });
-  const [onlyStars, setOnlyStars] = useState(false);
+  const [finished, setFinished] = useState<Batch>();
+  const [filter, setFilter] = useState('已学');
+  const [saveStar, setSaveStar] = useState(true);
+  const [undo, setUndo] = useState<Plan>();
+
+  const [, redraw] = useState(0);
   const [search, setSearch] = useState('');
   const [limit, setLimit] = useState(40);
   const [expanded, setExpanded] = useState('');
   const settings = useRef<HTMLDialogElement>(null);
   const main = useRef<HTMLElement>(null);
-  const batch = plan.batch;
+  const batch = active(plan);
   const current = batch?.keys[batch.index];
   const card = cards.get(current);
   const stats = plan.days[dayKey(date)] ?? { learned: 0, reviewed: 0, speaking: false };
   const due = dueKeys(plan, date.getTime());
-  const fresh = batch?.review ? plan.paused : batch;
+  const fresh = plan.sessions.find((b) => b.kind === plan.deck);
+  const rest = restToday(plan, date.getTime());
+  const left = remaining(plan, date.getTime());
+  const available = plan.deck === 'mixed' ? mixedRemaining(plan) : Infinity;
+  const nextNew = Math.min(left || plan.size, plan.size, available);
+  const suggested = rest && fresh === batch ? plan.sessions.find((b) => !isFresh(b.kind)) : batch;
+  const review = plan.sessions.find((b) => b.kind === 'review');
+  const offerNew = !available
+    ? '切换词书'
+    : fresh
+      ? '继续背词 · 还剩 ' + (fresh.keys.length - fresh.index) + ' 个'
+      : left
+        ? '学 ' + nextNew + ' 个新词'
+        : '额外加练';
+  const offerReview =
+    '复习 ' + (review ? review.keys.length - review.index : Math.min(due.length, plan.size)) + ' 个';
+  const weak = Object.entries(finished?.answers || {})
+    .filter(([, v]) => v === 'hard' || v === 'again')
+    .map(([k]) => k);
+  const sessionName = (k: Kind) => (k === 'review' ? '到期复习' : k === 'practice' ? '自由重练' : modes[k]);
 
   const learned = Object.keys(plan.records).filter((key) => cards.has(key));
 
-  const goal = plan.size * 2;
+  const goal = plan.goal;
+  const recent = learned.sort((a, b) => plan.records[b].seen - plan.records[a].seen);
+  const groups: Record<string, string[]> = {
+    已学: recent,
+    待巩固: recent.filter((k) => isWeak(plan.records[k])),
+    收藏: plan.stars,
+    手录: recent.filter((k) => cards.get(k).manual),
+    熟词: recent.filter((k) => plan.records[k].last === 'known'),
+  };
+  const autoRef = useRef('');
+  const last = useRef(plan);
+  last.current = plan;
+  useEffect(() => {
+    if (initial.locked) return;
+    let canceled = false;
+    refreshCards()
+      .then((changed) => {
+        if (!canceled) {
+          if (changed) redraw((i) => i + 1);
+          if (changed || !localStorage.getItem(storageKey)) commit(last.current);
+        }
+      })
+      .catch(() => {
+        if (!canceled) setMessage('词卡更新暂不可用，已保留本机内容');
+      });
+    return () => {
+      canceled = true;
+    };
+  }, [initial]);
+  useEffect(() => {
+    if (page !== 'study' || !batch) return;
+    const visibility = () => {
+      const p = last.current,
+        b = active(p);
+      if (!b) return;
+      const time = Date.now();
+      if (document.hidden) commit(updateBatch(p, b, { at: time }));
+      else if (b.revealed && time - b.at >= 300000) commit(updateBatch(p, b, { revealed: false, at: time }));
+    };
+    const hide = () => {
+      const p = last.current,
+        b = active(p);
+      if (b) commit(updateBatch(p, b, { at: Date.now() }));
+    };
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pagehide', hide);
+    return () => {
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('pagehide', hide);
+    };
+  }, [page, current]);
+  useEffect(() => {
+    if (page === 'study' && plan.auto && card && canSpeak && autoRef.current !== current) {
+      const id = window.setTimeout(() => {
+        autoRef.current = current;
+        say(card.text);
+      }, 120);
+      return () => clearTimeout(id);
+    }
+    if (page !== 'study') autoRef.current = '';
+  }, [page, current, plan.auto]);
   const canSpeak = 'speechSynthesis' in window && 'SpeechSynthesisUtterance' in window;
 
   useEffect(() => {
@@ -168,46 +284,72 @@ export default function MobileStudy() {
   }, [message]);
 
   function commit(next: Plan) {
+    last.current = next;
     setPlan(next);
     setDate(new Date());
     if (initial.locked) return;
     try {
-      localStorage.setItem(storageKey, serialize(next));
+      if (localStorage.getItem(storageKey) !== persisted.current) {
+        setStale(true);
+        return;
+      }
+      const encoded = serialize(next);
+      localStorage.setItem(storageKey, encoded);
+      persisted.current = encoded;
       setFailed(false);
     } catch {
       setFailed(true);
     }
   }
   function go(next: Page) {
+    if (page === 'study' && batch && next !== 'done' && next !== 'study')
+      commit(updateBatch(plan, batch, { at: Date.now() }));
+    setUndo(undefined);
     setDate(new Date());
     setMessage('');
     setPage(next);
   }
-  async function start(isReview: boolean) {
+  async function start(kind: Kind, practice?: string[], target?: Batch) {
     if (loading) return;
+    if (kind === 'mixed' && !available) {
+      settings.current.showModal();
+      return;
+    }
     setLoading(true);
-    let next: Plan;
     try {
-      next = await begin(plan, isReview, Date.now());
+      const time = Date.now();
+      const next = target ? resume(plan, target, time) : await begin(plan, kind, time, practice);
+      if (next === plan) {
+        setMessage(
+          kind === 'review'
+            ? '还没有到期的词'
+            : kind === 'practice'
+              ? '暂无可练词卡'
+              : kind === 'mixed'
+                ? '当前搭配已学完，可切换单本词书'
+                : '这本词书学完了，可以切换词书',
+        );
+        return;
+      }
+      commit(next);
+      go('study');
     } catch {
       setMessage('词书暂时无法加载，请检查网络后重试');
-      return;
     } finally {
       setLoading(false);
     }
-    if (next.batch?.review !== isReview) {
-      setMessage(isReview ? '还没有到期的词' : '这本词书学完了，可以切换词书');
-      return;
-    }
-    commit(next);
-    go('study');
   }
-  function answer(remembered: boolean) {
-    commit(rate(plan, remembered, Date.now()));
-    if (batch.index === batch.keys.length - 1) {
-      setFinished({ size: batch.keys.length, review: batch.review });
+  function answer(rating: Rating) {
+    const result = rate(plan, rating, Date.now());
+    commit(result.plan);
+    if (result.finished) {
+      setFinished(result.finished);
       go('done');
     }
+    setUndo(rating === 'known' ? plan : undefined);
+  }
+  function reveal() {
+    commit(updateBatch(plan, batch, { revealed: true, at: Date.now() }));
   }
   function favorite(key: string) {
     const saved = plan.stars.includes(key);
@@ -225,45 +367,105 @@ export default function MobileStudy() {
       </button>
     );
   }
+  function say(text: string) {
+    window.speechSynthesis.cancel();
+    const speech = new SpeechSynthesisUtterance(text);
+    speech.lang = 'en-US';
+    speech.voice = voices.find((v) => v.voiceURI === plan.voice) || null;
+    speech.onerror = (e) => {
+      if (!['canceled', 'interrupted'].includes(e.error)) setMessage('这台设备暂时无法朗读');
+    };
+    window.speechSynthesis.speak(speech);
+  }
   function audio(text: string) {
     if (!canSpeak) return null;
     return (
-      <button
-        className="icon sound"
-        aria-label="朗读"
-        onClick={() => {
-          window.speechSynthesis.cancel();
-          const speech = new SpeechSynthesisUtterance(text);
-          speech.lang = 'en-US';
-          speech.voice = voices.find((v) => v.voiceURI === plan.voice) || null;
-          speech.onerror = (e) => {
-            if (!['canceled', 'interrupted'].includes(e.error)) setMessage('这台设备暂时无法朗读');
-          };
-          window.speechSynthesis.speak(speech);
-        }}
-      >
+      <button className="icon sound" aria-label="朗读" onClick={() => say(text)}>
         <Volume2 size={20} />
       </button>
     );
   }
-  function book(starred: boolean) {
+  function book(section = '已学') {
     setLimit(40);
-    setOnlyStars(starred);
+    setFilter(section);
     setExpanded('');
     setSearch('');
     go('book');
   }
   const results =
     page === 'book'
-      ? (onlyStars
-          ? plan.stars.filter((key) => cards.has(key))
-          : learned.sort((a, b) => plan.records[b].seen - plan.records[a].seen)
-        ).filter((key) =>
-          (cards.get(key).text + ' ' + cards.get(key).meaning)
-            .toLowerCase()
-            .includes(search.trim().toLowerCase()),
-        )
+      ? groups[filter].filter((k) => {
+          const c = cards.get(k);
+          return c && normalize(c.text + ' ' + c.meaning).includes(normalize(search));
+        })
       : [];
+  function detail(key: string) {
+    const item = cards.get(key);
+    const [first, ...more] = item.meaning
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return (
+      <>
+        {item.pending && <p className="notes">内容待校对 · 暂停复习</p>}
+        <p>{first || '尚未添加释义'}</p>
+        {item.context && <small className="usage">{item.context}</small>}
+        {item.example && (
+          <div className="example">
+            <b>例句</b>
+            {audio(item.example)}
+            <p lang="en">{item.example}</p>
+            {item.translation && (
+              <details>
+                <summary>中文对照</summary>
+                <span>{item.translation}</span>
+              </details>
+            )}
+            <button
+              className="practice"
+              onClick={() => {
+                setSample(item.example);
+                go('speak');
+              }}
+            >
+              用这句跟读 →
+            </button>
+          </div>
+        )}
+        {(item.tip || more.length > 0) && (
+          <details>
+            <summary>用法与其他释义</summary>
+            {[item.tip, ...more].filter(Boolean).join('\n')}
+          </details>
+        )}
+      </>
+    );
+  }
+  const reflect = page === 'done' && finished && (
+    <div className="answer-list">
+      {finished.keys.map((k) => (
+        <div key={k}>
+          <span>
+            <b lang="en">{cards.get(k).text}</b>
+            <small>{cards.get(k).meaning.split('\n')[0]}</small>
+          </span>
+          <em data-rating={finished.answers[k]}>{labels[finished.answers[k]] || '已作答'}</em>
+        </div>
+      ))}
+    </div>
+  );
+  const undoButton = undo && (
+    <button
+      className="undo"
+      onClick={() => {
+        commit({ ...undo, stars: plan.stars });
+        setUndo(undefined);
+        setPage('study');
+      }}
+    >
+      已移入熟词 · 撤销
+    </button>
+  );
   const back = (
     <button disabled={loading} className="icon" aria-label="返回首页" onClick={() => go('home')}>
       <ArrowLeft />
@@ -279,10 +481,14 @@ export default function MobileStudy() {
       <Settings2 size={23} />
     </button>
   );
-  const nextDue = Math.min(...learned.map((key) => plan.records[key].due));
+  const nextDue = Math.min(
+    ...learned
+      .filter((k) => plan.records[k].last !== 'known' && !cards.get(k).pending)
+      .map((key) => plan.records[key].due),
+  );
   const reviewHint = due.length
     ? '现在复习'
-    : !learned.length
+    : !Number.isFinite(nextDue)
       ? '暂无到期词'
       : '下次 ' +
         new Date(nextDue).toLocaleString('zh-CN', {
@@ -297,6 +503,14 @@ export default function MobileStudy() {
       {loading && (
         <div className="loading" role="status">
           正在取词…
+        </div>
+      )}
+      {stale && (
+        <div className="warning" role="alert">
+          其他页面已更改记录，当前页暂停保存。
+          <button style={{ textDecoration: 'underline' }} onClick={() => location.reload()}>
+            加载最新进度
+          </button>
         </div>
       )}
       {(failed || initial.locked) && (
@@ -323,7 +537,7 @@ export default function MobileStudy() {
       {page === 'study' && (
         <header>
           {back}
-          <b>{batch.review ? '到期复习' : decks[card.deck]}</b>
+          <b>{sessionName(batch.kind)}</b>
           {favorite(current)}
         </header>
       )}
@@ -347,7 +561,10 @@ export default function MobileStudy() {
             plan={plan}
             onRestore={(next) => {
               setPlan(next);
-              setInitial({ plan: next, locked: false });
+              persisted.current = localStorage.getItem(storageKey);
+              setInitial({ plan: next, locked: false, raw: persisted.current });
+              setStale(false);
+              setFinished(undefined);
               setFailed(false);
               go('home');
               setMessage('已恢复学习记录');
@@ -357,7 +574,7 @@ export default function MobileStudy() {
         {page === 'speak' && (
           <Speaking
             voice={plan.voice}
-            example={sample || cards.get(learned.at(-1))?.example}
+            example={sample || cards.get(learned[0])?.example}
             onPractice={() => {
               const key = dayKey(new Date());
               const today = plan.days[key] || { learned: 0, reviewed: 0 };
@@ -374,7 +591,15 @@ export default function MobileStudy() {
             <Week plan={plan} date={date} />
             <article className="ticket">
               <div className="scenery">
-                <span>今日新词</span>
+                <span>
+                  {rest
+                    ? '今天只复习'
+                    : left
+                      ? '今日新词'
+                      : stats.learned > goal
+                        ? '已加练 ' + (stats.learned - goal) + ' 个'
+                        : '今日目标已完成'}
+                </span>
                 <div>
                   <strong>{stats.learned}</strong> / {goal} 词
                 </div>
@@ -383,20 +608,56 @@ export default function MobileStudy() {
               <div className="plan">
                 <button className="deck" onClick={() => settings.current.showModal()}>
                   <Layers size={18} />
-                  <b>{decks[plan.deck]}</b>
+                  <b>{modes[plan.deck]}</b>
                   <ChevronRight size={16} />
                 </button>
                 <span>
-                  {fresh ? '还剩 ' + (fresh.keys.length - fresh.index) + ' 词' : '每组 ' + plan.size + ' 词'}
+                  {available <= 20
+                    ? '混合剩余 ' + available + ' 张'
+                    : plan.deck === 'mixed'
+                      ? '实用词 4 ∶ 表达 1'
+                      : '每组 ' + plan.size + ' 个'}
                 </span>
               </div>
-              <button className="primary" onClick={() => start(false)}>
-                {fresh ? '继续背词' : '开始背词'}
-                <ArrowRight size={21} />
-              </button>
+              {suggested ? (
+                <button className="primary" onClick={() => start(suggested.kind, undefined, suggested)}>
+                  继续{suggested.kind === 'practice' ? '重练' : suggested.kind === 'review' ? '复习' : '背词'}{' '}
+                  · 剩 {suggested.keys.length - suggested.index} 个 <ArrowRight size={18} />
+                </button>
+              ) : due.length ? (
+                <button className="primary" onClick={() => start('review')}>
+                  {offerReview} <ArrowRight size={18} />
+                </button>
+              ) : !rest ? (
+                <button className="primary" onClick={() => start(plan.deck)}>
+                  {offerNew} <ArrowRight size={18} />
+                </button>
+              ) : (
+                <p className="summary">到期词已清空</p>
+              )}
+              {!rest && (suggested ? !isFresh(suggested.kind) : !!due.length) && (
+                <button className="under" onClick={() => start(plan.deck)}>
+                  {offerNew}
+                </button>
+              )}
+              {(rest || due.length >= plan.size * 2) && (
+                <button
+                  className="under"
+                  onClick={() => commit({ ...plan, rest: rest ? undefined : dayKey(new Date()) })}
+                >
+                  {rest ? '恢复今日新词' : '今天只复习'}
+                </button>
+              )}
+              {plan.sessions
+                .filter((b) => b.kind === 'practice' && b !== suggested)
+                .map((b, i) => (
+                  <button key={i} className="under" onClick={() => start(b.kind, undefined, b)}>
+                    继续重练 · 剩 {b.keys.length - b.index} 个
+                  </button>
+                ))}
             </article>
             <div className="shortcuts">
-              <button onClick={() => start(true)}>
+              <button onClick={() => start('review')}>
                 <i>
                   <RotateCcw size={20} />
                 </i>
@@ -407,7 +668,18 @@ export default function MobileStudy() {
                 <strong>{due.length}</strong>
                 <ChevronRight size={17} />
               </button>
-              <button onClick={() => book(true)}>
+              <button onClick={() => book('待巩固')}>
+                <i>
+                  <Layers size={20} />
+                </i>
+                <span>
+                  <b>待巩固</b>
+                  <small>不认识和模糊的词</small>
+                </span>
+                <strong>{groups['待巩固'].length}</strong>
+                <ChevronRight size={17} />
+              </button>
+              <button onClick={() => book('收藏')}>
                 <i>
                   <Bookmark size={20} />
                 </i>
@@ -420,7 +692,7 @@ export default function MobileStudy() {
               </button>
             </div>
             <p className="summary">
-              已记录 {learned.length} 词 <span>·</span> 今天复习 {stats.reviewed} 词
+              已记录 {learned.length} 词 <span>·</span> 今天复习 {stats.reviewed} 次
               {stats.speaking ? ' · 已跟读' : ''}
             </p>
           </section>
@@ -428,7 +700,17 @@ export default function MobileStudy() {
         {page === 'study' && (
           <section className="study" key={current}>
             <div className="meter">
-              <span>{batch.review ? '复习' : '新词'}</span>
+              <span>
+                {batch.kind === 'review'
+                  ? '复习'
+                  : batch.kind === 'practice'
+                    ? '重练'
+                    : batch.kind === 'mixed'
+                      ? card.expression
+                        ? '口语表达'
+                        : '实用词'
+                      : '新词'}
+              </span>
               <progress aria-label="本组进度" value={batch.index + 1} max={batch.keys.length} />
               <b>
                 {batch.index + 1} / {batch.keys.length}
@@ -446,29 +728,10 @@ export default function MobileStudy() {
               </div>
               {batch.revealed ? (
                 <div className="detail" aria-live="polite">
-                  <p>{card.meaning}</p>
-                  {card.example && (
-                    <div className="example">
-                      <b>例句</b>
-                      <p lang="en">{card.example}</p>
-                      {audio(card.example)}
-                      <button
-                        className="practice"
-                        onClick={() => {
-                          setSample(card.example);
-                          go('speak');
-                        }}
-                      >
-                        用这句跟读 →
-                      </button>
-                    </div>
-                  )}
+                  {detail(current)}
                 </div>
               ) : (
-                <button
-                  className="flip"
-                  onClick={() => commit({ ...plan, batch: { ...batch, revealed: true } })}
-                >
+                <button className="flip" onClick={reveal}>
                   <span>先回想词义，再轻触翻面</span>
                 </button>
               )}
@@ -477,41 +740,76 @@ export default function MobileStudy() {
         )}
         {page === 'done' && (
           <section className="done">
-            <CircleCheck size={56} />
-            <h1>这组完成了</h1>
+            <CircleCheck size={40} />
+            <h1>{finished.kind === 'practice' ? '重练完成' : '这组完成了'}</h1>
+            {undoButton}
             <p>
-              本组{finished.review ? '复习' : '新学'} {finished.size} 词
+              {finished.kind === 'practice'
+                ? '重练不改变复习时间'
+                : '认识 ' +
+                  Object.values(finished.answers).filter((v) => v === 'good').length +
+                  ' 个 · 待巩固 ' +
+                  weak.length +
+                  ' 个'}
             </p>
-            <p>
-              今天已学 {stats.learned} 词，复习 {stats.reviewed} 词
-            </p>
-            <button className="primary" onClick={() => start(!!due.length)}>
-              {due.length ? '复习到期词' : '再学一组'}
-              <ArrowRight size={20} />
-            </button>
-            <button className="plain" onClick={() => go('home')}>
-              返回首页
+            <small>
+              {left ? '今日还差 ' + left + ' 个新词' : '已完成今日新词目标'} · 已复习 {stats.reviewed} 次
+            </small>
+            {weak.length > 0 && (
+              <button className="primary" onClick={() => start('practice', weak)}>
+                只练这 {weak.length} 个
+              </button>
+            )}
+            {reflect}
+            {finished.kind === 'practice' && (
+              <button className="plain" onClick={() => start('practice', finished.keys)}>
+                再练一遍
+              </button>
+            )}
+            {(suggested || due.length > 0 || !rest) && (
+              <button
+                className={weak.length ? 'plain' : 'primary'}
+                onClick={() =>
+                  suggested
+                    ? start(suggested.kind, undefined, suggested)
+                    : start(due.length ? 'review' : plan.deck)
+                }
+              >
+                {suggested ? '继续' + sessionName(suggested.kind) : due.length ? offerReview : offerNew}
+                <ArrowRight size={18} />
+              </button>
+            )}
+            <button className="under" onClick={() => go('home')}>
+              结束本组，返回首页
             </button>
           </section>
         )}
         {page === 'book' && (
           <section className="book">
-            <div className="tabs">
-              {['已学 ' + learned.length, '收藏 ' + plan.stars.length].map((text, i) => (
-                <button key={i} aria-pressed={onlyStars === !!i} onClick={() => book(!!i)}>
-                  {text}
+            <div className="tabs filters">
+              {Object.entries(groups).map(([name, list]) => (
+                <button key={name} aria-pressed={name === filter} onClick={() => book(name)}>
+                  {name}
+                  <small>{list.length}</small>
                 </button>
               ))}
             </div>
-            <button
-              className="add-word"
-              onClick={() => {
-                setDuplicate(false);
-                addDialog.current.showModal();
-              }}
-            >
-              ＋ 手动添加生词
-            </button>
+            <div className="tools">
+              {results.length > 0 && (
+                <button className="practice" onClick={() => start('practice', results.slice(0, plan.size))}>
+                  练这 {Math.min(results.length, plan.size)} 个
+                </button>
+              )}
+              <button
+                className="add-word"
+                onClick={() => {
+                  setDuplicate(false);
+                  addDialog.current.showModal();
+                }}
+              >
+                ＋ 手动添加生词
+              </button>
+            </div>
             <label className="search">
               <Search size={18} />
               <input
@@ -531,9 +829,14 @@ export default function MobileStudy() {
                 <p>
                   {search
                     ? '没有匹配的词'
-                    : onlyStars
+                    : filter === '收藏'
                       ? '点背词页右上角的书签，就能在这里回看'
-                      : '学完第一个词，它就会出现在这里'}
+                      : {
+                          已学: '完成一次自评后，单词会出现在这里',
+                          待巩固: '暂时没有需要巩固的词',
+                          手录: '手动添加的词会出现在这里',
+                          熟词: '选择「早就会了」的词会放在这里',
+                        }[filter]}
                 </p>
               </div>
             )}
@@ -553,8 +856,18 @@ export default function MobileStudy() {
                   {favorite(key)}
                   {expanded === key && (
                     <div className="entry">
-                      <p>{item.meaning}</p>
-                      {item.example && <p lang="en">{item.example}</p>}
+                      {detail(key)}
+                      {plan.records[key]?.last === 'known' && (
+                        <button
+                          className="practice"
+                          onClick={() => {
+                            commit(restoreKnown(plan, key, Date.now()));
+                            setMessage('已恢复到期复习');
+                          }}
+                        >
+                          恢复复习
+                        </button>
+                      )}
                     </div>
                   )}
                 </article>
@@ -570,22 +883,36 @@ export default function MobileStudy() {
       </main>
       {page === 'study' && (
         <footer>
+          {undoButton}
           {batch.revealed ? (
-            <div className="ratings">
-              <button onClick={() => answer(false)}>
-                没记住<small>10 分钟后</small>
+            batch.kind === 'practice' ? (
+              <button className="primary" onClick={() => answer('next')}>
+                {batch.index + 1 === batch.keys.length ? '完成重练' : '下一张'}
               </button>
-              <button onClick={() => answer(true)}>
-                记住了<small>{(plan.records[current]?.level ?? 0) > 0 ? '延长间隔' : '明天复习'}</small>
-              </button>
-            </div>
+            ) : (
+              <div className="ratings">
+                <button onClick={() => answer('again')}>
+                  不认识<small>10 分钟后</small>
+                </button>
+                <button onClick={() => answer('hard')}>
+                  模糊<small>4 小时后</small>
+                </button>
+                <button onClick={() => answer('good')}>
+                  认识<small>{intervals[Math.min((plan.records[current]?.level || 0) + 1, 5)]} 天后</small>
+                </button>
+              </div>
+            )
           ) : (
-            <button
-              className="primary"
-              onClick={() => commit({ ...plan, batch: { ...batch, revealed: true } })}
-            >
-              查看释义
-            </button>
+            <>
+              {isFresh(batch.kind) && (
+                <button className="under" onClick={() => answer('known')}>
+                  早就会了，跳过
+                </button>
+              )}
+              <button className="primary" onClick={reveal}>
+                查看释义
+              </button>
+            </>
           )}
         </footer>
       )}
@@ -595,7 +922,7 @@ export default function MobileStudy() {
             <House />
             学习
           </button>
-          <button aria-current={page === 'book' ? 'page' : undefined} onClick={() => book(false)}>
+          <button aria-current={page === 'book' ? 'page' : undefined} onClick={() => book()}>
             <BookOpen />
             词本
           </button>
@@ -621,31 +948,29 @@ export default function MobileStudy() {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            const id = word.trim().toLowerCase();
-            const key = plan.deck + '/' + id;
+            const id = normalize(word);
+            const deck = plan.deck === 'slang' ? 'slang' : 'academic';
+            const key = deck + '/manual/' + (crypto.randomUUID?.() ?? Date.now().toString());
             if (
-              [
-                ...(plan.batch?.keys ?? []),
-                ...(plan.paused?.keys ?? []),
-                ...(plan.otherBook?.keys ?? []),
-                ...learned,
-              ].some((k) => cards.get(k).text.toLowerCase() === id)
+              [...plan.sessions.flatMap((s) => s.keys), ...learned, ...plan.stars].some(
+                (k) => normalize(cards.get(k).text) === id,
+              )
             ) {
               setDuplicate(true);
               return;
             }
             const now = Date.now();
-            cards.set(key, { deck: plan.deck, text: word.trim(), ipa: '', meaning: meaning.trim() });
+            cards.set(key, { deck, manual: true, text: word.trim(), ipa: '', meaning: meaning.trim() });
             commit({
               ...plan,
-              stars: [...new Set([key, ...plan.stars])],
+              stars: saveStar ? [key, ...plan.stars] : plan.stars,
               records: { ...plan.records, [key]: { seen: now, due: now, level: 0 } },
             });
             setWord('');
             setMeaning('');
             addDialog.current.close();
-            book(true);
-            setMessage('已加入收藏和待复习列表');
+            book('手录');
+            setMessage('已加入待复习列表');
           }}
         >
           <label>
@@ -671,6 +996,10 @@ export default function MobileStudy() {
               onChange={(e) => setMeaning(e.target.value)}
             />
           </label>
+          <label className="check">
+            <input type="checkbox" checked={saveStar} onChange={(e) => setSaveStar(e.target.checked)} />
+            同时加入收藏
+          </label>
           {duplicate && <p>已在词本或当前学习组中</p>}
           <button type="submit" className="primary" disabled={!word.trim() || !meaning.trim()}>
             添加并安排复习
@@ -679,25 +1008,35 @@ export default function MobileStudy() {
       </dialog>
       <dialog ref={settings} aria-label="学习设置">
         <header>
-          <h2>学习设置</h2>
+          <h2>
+            学习设置 <small>· v3.0</small>
+          </h2>
           <button className="icon" aria-label="关闭" onClick={() => settings.current.close()}>
             <X />
           </button>
         </header>
-        <h3>选择词书</h3>
-        {(Object.keys(decks) as Deck[]).map((deck) => (
+        <h3>学习模式</h3>
+        {(Object.keys(modes) as Mode[]).map((deck) => (
           <button
             key={deck}
             className="option"
             aria-pressed={plan.deck === deck}
             onClick={() => commit(switchBook(plan, deck))}
           >
-            {decks[deck]}
-            <small>{sizes[deck].toLocaleString()} 词</small>
+            {modes[deck]}
+            <small>{deck === 'mixed' ? '4 个实用词 + 1 个表达' : sizes[deck].toLocaleString() + ' 词'}</small>
             {plan.deck === deck && <Check size={18} />}
           </button>
         ))}
-        {(fresh || plan.otherBook) && <p>切换词书会保留各自的学习位置。</p>}
+        <p>混合模式还可学 {mixedRemaining(plan)} 张，每五张含一个表达。切换模式会保留进度。</p>
+        <h3>每日新词目标</h3>
+        <div className="tabs">
+          {[5, ...(goal === 6 ? [6] : []), 10, 15, 20].map((n) => (
+            <button key={n} aria-pressed={goal === n} onClick={() => commit({ ...plan, goal: n })}>
+              {n} 词
+            </button>
+          ))}
+        </div>
         <h3>每组词数</h3>
         <div className="tabs">
           {[3, 5, 10].map((size) => (
@@ -706,10 +1045,20 @@ export default function MobileStudy() {
             </button>
           ))}
         </div>
-        <p>每天以两组新词为目标。调整词数从下一组生效。</p>
+        <p>新组按剩余目标取词，调整组大小不影响已开始的组。</p>
         <p>
-          <Headphones size={16} /> 背词默认静音，点击喇叭才朗读。
+          <Headphones size={16} /> 背词默认静音，随时可点喇叭朗读。
         </p>
+        {canSpeak && (
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={!!plan.auto}
+              onChange={(e) => commit({ ...plan, auto: e.target.checked })}
+            />
+            翻到新卡时自动朗读
+          </label>
+        )}
         {voices.length > 0 && (
           <label>
             英语发音
@@ -738,7 +1087,7 @@ export default function MobileStudy() {
           <ChevronRight size={18} />
         </button>
         <p>
-          今天复习 {stats.reviewed} 词 · 累计记录 {learned.length} 词{stats.speaking ? ' · 已跟读' : ''}
+          今天复习 {stats.reviewed} 次 · 累计记录 {learned.length} 词{stats.speaking ? ' · 已跟读' : ''}
         </p>
         <button className="primary" onClick={() => settings.current.close()}>
           完成
