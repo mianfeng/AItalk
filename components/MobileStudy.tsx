@@ -61,7 +61,7 @@ function Brand() {
   return (
     <span className="brand">
       <BookOpen size={24} strokeWidth={1.7} />
-      LinguaFlow
+      Wayword
     </span>
   );
 }

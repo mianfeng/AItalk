@@ -1,4 +1,4 @@
-# AItalk 项目现状
+# Wayword 项目现状
 
 更新于 2026-12-26。新版围绕手机短时背词设计。历史基线见[重构前评估](reviews/README.md)，新版验证见[任务 006](../tasks/006-study-release.md)。
 

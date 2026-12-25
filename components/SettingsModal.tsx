@@ -68,14 +68,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleShareBackup = async () => {
     const data = createBackupObject();
-    const fileName = `lingua_progress_${new Date().toISOString().slice(0, 10)}.json`;
+    const fileName = `wayword_progress_${new Date().toISOString().slice(0, 10)}.json`;
     const file = new File([JSON.stringify(data, null, 2)], fileName, { type: 'application/json' });
 
     if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
         try {
             await navigator.share({
                 files: [file],
-                title: 'LinguaFlow 学习进度备份',
+                title: 'Wayword 学习进度备份',
                 text: '这是我的英语学习进度备份文件。'
             });
         } catch (e) {
@@ -91,7 +91,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(backupData, null, 2));
     const link = document.createElement("a");
     link.setAttribute("href", dataStr);
-    link.setAttribute("download", `lingua_backup_${new Date().toISOString().slice(0, 10)}.json`);
+    link.setAttribute("download", `wayword_backup_${new Date().toISOString().slice(0, 10)}.json`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);

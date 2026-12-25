@@ -1,6 +1,6 @@
-# AItalk
+# Wayword
 
-LinguaFlow 是一个移动端优先的英语学习项目，使用 React、TypeScript 和 Vite。适合利用上班间隙背词，支持新词卡片、到期复习、个人词本和本机跟读。
+Wayword 是一个移动端优先的英语学习项目，使用 React、TypeScript 和 Vite。适合利用上班间隙背词，支持新词卡片、到期复习、个人词本和本机跟读。
 
 ## 手机使用
 

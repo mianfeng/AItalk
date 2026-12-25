@@ -1,6 +1,6 @@
 {
-  "name": "LinguaFlow - AI 口语私教",
-  "description": "基于 Gemini Live API 的实时英语口语陪练。它能通过每日任务帮助你积累词汇，并在模拟对话中纠正你的发音和语法。",
+  "name": "Wayword · 随手背词",
+  "description": "利用零碎时间学习英语单词和口语表达，按时复习，用例句练习跟读。",
   "requestFramePermissions": [
     "microphone"
   ]

@@ -16,7 +16,7 @@ export function Backup({ plan, onRestore }: { plan: Plan; onRestore: (plan: Plan
         setNote('已复制学习记录');
         return;
       }
-      const file = new File([text], 'aitalk-' + new Date().toISOString().slice(0, 10) + '.json', {
+      const file = new File([text], 'wayword-' + new Date().toISOString().slice(0, 10) + '.json', {
         type: 'application/json',
       });
       if (action === 'share' && navigator.canShare?.({ files: [file] })) {
