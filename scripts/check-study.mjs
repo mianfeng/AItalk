@@ -187,13 +187,42 @@ try {
   q = answer(answer(q, 'again', later), 'good', later);
   assert.deepEqual(active(q), open);
   q = answer(await begin(q, 'review', later + 600000), 'good', later + 600000);
-  assert.deepEqual(q.days[dayKey(new Date(later))], {
+  const { reviews, ...daily } = q.days[dayKey(new Date(later))];
+  assert.equal(new Set(reviews).size, 3);
+  assert.deepEqual(daily, {
     learned: 0,
     reviewed: 3,
     first: { [a]: false, [c]: true },
   });
   assert.equal(remaining({ ...q, size: 10 }, t), 7);
   assert.equal(restToday({ ...q, rest: day }, later), false);
+  const { cached, cleanCopy, fresh, merge, withDevice } =
+    await server.ssrLoadModule('/services/syncModel.ts');
+  const snapshot = (plan) => parseBackup(serialize(plan));
+  const local = snapshot({ ...p, stars: [a, b], voice: 'device', auto: true, completedPages: ['page'] });
+  const remote = snapshot({ ...q, stars: [c], goal: 15 });
+  const clean = cleanCopy(local);
+  assert.ok(['auto', 'voice', 'completedPages'].every((key) => !(key in clean.plan)));
+  assert.equal(withDevice(remote, local.plan).plan.voice, 'device');
+  assert.equal(withDevice(remote, emptyPlan).plan.auto, undefined);
+  assert.deepEqual(fresh().items, []);
+  assert.throws(() => cached('{}'));
+  const base = { ...p, stars: [a] };
+  const combined = merge(base, local, remote);
+  assert.deepEqual(combined.plan.stars.sort(), [b, c].sort());
+  assert.equal(combined.plan.goal, 15);
+  assert.deepEqual(combined.plan.records, remote.plan.records);
+  assert.equal(combined.plan.days[day].learned, 3);
+  assert.equal(combined.plan.days[dayKey(new Date(later))].reviewed, 3);
+  assert.equal(merge(base, combined, remote).plan.days[dayKey(new Date(later))].reviewed, 3);
+  const phone = snapshot(answer(shown, 'again', t + 10));
+  const desktop = snapshot(answer(answer(shown, 'hard', t + 1), 'good', t + 2));
+  const together = merge(shown, phone, desktop);
+  assert.equal(together.plan.days[day].learned, 2);
+  assert.equal(together.plan.records[a].last, 'again');
+  assert.equal(together.plan.records[b].last, 'good');
+  const pending = active(together.plan);
+  assert.deepEqual(pending.keys.slice(pending.index), [c]);
   const historic = activate(
     parseBackup(
       JSON.stringify({
@@ -227,6 +256,10 @@ try {
   );
   assert.equal(old.items[0][1].manual, true);
   assert.equal(old.plan.days[day].learned, 2);
+  const mixedHistory = merge(emptyPlan, old, local);
+  assert.deepEqual(new Set(mixedHistory.plan.stars), new Set([...old.plan.stars, a, b]));
+  assert.equal(mixedHistory.plan.days[day].learned, 5);
+  assert.equal(merge(emptyPlan, mixedHistory, old).plan.days[day].learned, 5);
   const k = 'slang/friendzone';
   const before = { text: 'friendzone', ipa: '/ˈfrɛnd.zoʊn/', meaning: 'n. /', deck: 'slang' };
   const data = {
@@ -264,7 +297,7 @@ try {
     files.length,
     'pages,',
     sizes.mixed,
-    'mix candidates. Daily targets, resumption, reviews, practice, migration and backups OK.',
+    'mix candidates. Daily targets, resumption, reviews, practice, migration, backups and cloud merges OK.',
   );
 } finally {
   globalThis.fetch = originalFetch;

@@ -23,7 +23,14 @@ export type Card = {
   legacyPublic?: boolean;
 };
 export type Entry = { level: number; due: number; seen: number; last?: Rating };
-type Day = { learned: number; reviewed: number; speaking?: boolean; first?: Record<string, boolean> };
+type Day = {
+  learned: number;
+  reviewed: number;
+  speaking?: boolean;
+  first?: Record<string, boolean>;
+  newKeys?: string[];
+  reviews?: string[];
+};
 export type Batch = {
   kind: Kind;
   keys: string[];
@@ -240,8 +247,15 @@ export function rate(plan: Plan, rating: Rating, now: number): { plan: Plan; fin
   const stats = { ...totals };
   if (b.kind === 'review') {
     stats.reviewed++;
+    stats.reviews = [
+      ...(totals.reviews ?? []),
+      crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'),
+    ];
     stats.first = { ...totals.first, [key]: totals.first?.[key] ?? rating === 'good' };
-  } else if (rating !== 'known') stats.learned++;
+  } else if (rating !== 'known') {
+    stats.learned++;
+    stats.newKeys = [...(totals.newKeys ?? []), key];
+  }
   return {
     finished,
     plan: {

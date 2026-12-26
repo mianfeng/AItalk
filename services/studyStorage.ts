@@ -12,14 +12,14 @@ import {
   type Batch,
 } from './pocketStudy';
 import type { DailyStats, VocabularyItem } from '../types';
-type Snapshot = { version: 3; plan: Plan; items: [string, Card][] };
+export type Snapshot = { version: 3; plan: Plan; items: [string, Card][] };
 function requireValid(condition: unknown): asserts condition {
   if (!condition) throw Error('无法识别的学习记录');
 }
 const count = (n: number) => Number.isInteger(n) && n >= 0;
 const dictionary = (o: unknown) => o && typeof o === 'object' && !Array.isArray(o);
 
-function validate(snapshot: Snapshot) {
+export function validate(snapshot: Snapshot) {
   const { plan, items } = snapshot;
   requireValid(
     snapshot.version === 3 &&
@@ -41,7 +41,13 @@ function validate(snapshot: Snapshot) {
   );
   const keys = new Set<string>();
   for (const [key, c] of items) {
-    requireValid(validCard(c) && typeof key === 'string' && key.startsWith(c.deck + '/') && !keys.has(key));
+    requireValid(
+      typeof c?.deck === 'string' &&
+        validCard(c) &&
+        typeof key === 'string' &&
+        key.startsWith(c.deck + '/') &&
+        !keys.has(key),
+    );
     keys.add(key);
   }
   for (const [key, r] of Object.entries(plan.records))
@@ -57,6 +63,9 @@ function validate(snapshot: Snapshot) {
     requireValid(
       count(d.learned) &&
         count(d.reviewed) &&
+        [d.newKeys, d.reviews].every(
+          (a) => a === undefined || (Array.isArray(a) && a.every((k) => typeof k === 'string')),
+        ) &&
         (!d.first || (dictionary(d.first) && Object.values(d.first).every((x) => typeof x === 'boolean'))),
     );
   requireValid(typeof plan.deck === 'string' && plan.stars.every((k) => keys.has(k)));
@@ -172,7 +181,12 @@ export function readPlan() {
   if (raw !== null) return activate(parseBackup(raw));
   const words = localStorage.getItem('lingua_vocab');
   const history = localStorage.getItem('lingua_stats_history');
-  if (!words && !history) return { ...emptyPlan, voice: localStorage.getItem('lingua_voice_uri') || '' };
+  if (!words && !history)
+    return activate({
+      version: 3,
+      items: [],
+      plan: { ...emptyPlan, voice: localStorage.getItem('lingua_voice_uri') || '' },
+    });
   return activate(
     legacy(
       JSON.parse(words || '[]'),

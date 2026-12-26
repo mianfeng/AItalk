@@ -1059,3 +1059,76 @@ summary {
     margin-top: 0;
   }
 }
+.account {
+  overflow-wrap: anywhere;
+}
+.account h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.account form {
+  margin-top: 18px;
+}
+.account .plain {
+  margin-top: 12px;
+}
+.account h3 {
+  margin-top: 0;
+}
+.account .under {
+  display: block;
+  width: 100%;
+}
+.account-count,
+.sync-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 0;
+  gap: 8px;
+  border-block: 1px solid var(--line);
+  font-size: 14px;
+}
+.account-count + .account-count {
+  border-top: 0;
+}
+.account-count span {
+  color: var(--sub);
+  text-align: right;
+}
+.account .danger,
+.sync-alert {
+  color: var(--amber);
+}
+.account-link,
+.account h2 svg {
+  color: var(--blue);
+}
+.account-link small {
+  text-align: right;
+}
+.account-message,
+.sync-alert {
+  border-radius: 12px;
+  background: var(--note);
+  padding: 12px;
+}
+.sync-alert {
+  justify-content: center;
+  width: 100%;
+  margin: 10px 0;
+}
+main > .account {
+  margin: 16px var(--gutter) max(24px, env(safe-area-inset-bottom));
+}
+.account .plain {
+  display: flex;
+  align-items: center;
+}
+.account .under {
+  color: var(--blue);
+}
+.account .danger {
+  color: var(--amber);
+}

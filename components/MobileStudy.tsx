@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Speaking from './Speaking';
 import { Backup } from './Backup';
-import { readPlan, serialize, refreshCards } from '../services/studyStorage';
+import { serialize, refreshCards } from '../services/studyStorage';
+import { Account } from './Account';
+import { loadStudy, useCloudSync } from '../hooks/useCloudSync';
+import type { User } from '@supabase/supabase-js';
 import {
   ArrowLeft,
   ArrowRight,
@@ -10,6 +13,7 @@ import {
   Check,
   ChevronRight,
   CircleCheck,
+  Cloud,
   Headphones,
   House,
   Layers,
@@ -28,7 +32,6 @@ import {
   dayKey,
   decks,
   dueKeys,
-  emptyPlan,
   rate,
   sizes,
   storageKey,
@@ -54,7 +57,7 @@ import {
 } from '../services/pocketStudy';
 import './mobile-study.css';
 
-type Page = 'home' | 'study' | 'book' | 'done' | 'speak' | 'backup';
+type Page = 'home' | 'study' | 'book' | 'done' | 'speak' | 'backup' | 'account';
 const dateText = (d: Date) =>
   d.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' });
 function Brand() {
@@ -110,26 +113,16 @@ function Week({ plan, date }: { plan: Plan; date: Date }) {
   );
 }
 
-function load() {
-  try {
-    return { plan: readPlan(), locked: false, raw: localStorage.getItem(storageKey) };
-  } catch {
-    return { plan: emptyPlan, locked: true, raw: null };
-  }
-}
-
-export default function MobileStudy() {
-  const [initial, setInitial] = useState(load);
-  const persisted = useRef(initial.raw);
-  const [stale, setStale] = useState(false);
-  useEffect(() => {
-    const changed = (e: StorageEvent) => {
-      if (e.key === storageKey || e.key === null)
-        setStale(localStorage.getItem(storageKey) !== persisted.current);
-    };
-    window.addEventListener('storage', changed);
-    return () => window.removeEventListener('storage', changed);
-  }, []);
+export default function MobileStudy({
+  user,
+  onAccount,
+  authFailed,
+}: {
+  user?: User;
+  onAccount: () => void;
+  authFailed: boolean;
+}) {
+  const [initial] = useState(() => loadStudy(user?.id));
   const [dark, setDark] = useState(() => document.documentElement.dataset.theme === 'dark');
   function toggleTheme() {
     const theme = dark ? 'light' : 'dark';
@@ -161,7 +154,6 @@ export default function MobileStudy() {
   const [page, setPage] = useState<Page>('home');
   const [date, setDate] = useState(() => new Date());
   const [message, setMessage] = useState('');
-  const [failed, setFailed] = useState(false);
   const [finished, setFinished] = useState<Batch>();
   const [filter, setFilter] = useState('已学');
   const [saveStar, setSaveStar] = useState(true);
@@ -213,6 +205,26 @@ export default function MobileStudy() {
   const autoRef = useRef('');
   const last = useRef(plan);
   last.current = plan;
+  const sync = useCloudSync({
+    uid: user?.id,
+    initial,
+    safe: !loading && (page === 'home' || page === 'account'),
+    apply(next) {
+      last.current = next;
+      setPlan(next);
+      setFinished(undefined);
+      setUndo(undefined);
+      setDate(new Date());
+      if (page === 'backup') go('home');
+    },
+  });
+  const { stale, failed } = sync;
+  const backup = () => go('backup');
+  function account() {
+    onAccount();
+    settings.current.close();
+    go('account');
+  }
   useEffect(() => {
     if (initial.locked) return;
     let canceled = false;
@@ -220,7 +232,7 @@ export default function MobileStudy() {
       .then((changed) => {
         if (!canceled) {
           if (changed) redraw((i) => i + 1);
-          if (changed || !localStorage.getItem(storageKey)) commit(last.current);
+          if (changed || (!user && !localStorage.getItem(storageKey))) commit(last.current);
         }
       })
       .catch(() => {
@@ -287,19 +299,7 @@ export default function MobileStudy() {
     last.current = next;
     setPlan(next);
     setDate(new Date());
-    if (initial.locked) return;
-    try {
-      if (localStorage.getItem(storageKey) !== persisted.current) {
-        setStale(true);
-        return;
-      }
-      const encoded = serialize(next);
-      localStorage.setItem(storageKey, encoded);
-      persisted.current = encoded;
-      setFailed(false);
-    } catch {
-      setFailed(true);
-    }
+    sync.save(next);
   }
   function go(next: Page) {
     if (page === 'study' && batch && next !== 'done' && next !== 'study')
@@ -505,6 +505,11 @@ export default function MobileStudy() {
           正在取词…
         </div>
       )}
+      {authFailed && (
+        <div className="warning" role="alert">
+          暂时无法加载云同步，当前为访客模式。请联网后重新打开。
+        </div>
+      )}
       {stale && (
         <div className="warning" role="alert">
           其他页面已更改记录，当前页暂停保存。
@@ -513,7 +518,7 @@ export default function MobileStudy() {
           </button>
         </div>
       )}
-      {(failed || initial.locked) && (
+      {failed && (
         <div className="warning" role="alert">
           无法读写本地记录，本次学习仅在当前页面保留
         </div>
@@ -548,25 +553,23 @@ export default function MobileStudy() {
           {openSettings}
         </header>
       )}
-      {page === 'backup' && (
+      {(page === 'backup' || page === 'account') && (
         <header>
           {back}
-          <b>备份与恢复</b>
+          <b>{page === 'backup' ? '备份与恢复' : '账号与云同步'}</b>
           <span style={{ width: 44 }} />
         </header>
       )}
       <main ref={main} inert={loading}>
+        {page === 'account' && (
+          <Account user={user} sync={sync} snapshot={() => JSON.parse(serialize(plan))} backup={backup} />
+        )}
         {page === 'backup' && (
           <Backup
             plan={plan}
-            onRestore={(next) => {
-              setPlan(next);
-              persisted.current = localStorage.getItem(storageKey);
-              setInitial({ plan: next, locked: false, raw: persisted.current });
-              setStale(false);
-              setFinished(undefined);
-              setFailed(false);
-              go('home');
+            connected={!!user}
+            onRestore={async (next) => {
+              await sync.replace(next);
               setMessage('已恢复学习记录');
             }}
           />
@@ -589,6 +592,12 @@ export default function MobileStudy() {
               <span>{dateText(date)}</span>
             </div>
             <Week plan={plan} date={date} />
+            {user && sync.detail && (
+              <button className="sync-alert" onClick={account}>
+                <Cloud size={17} />
+                {sync.state} · 查看云同步
+              </button>
+            )}
             <article className="ticket">
               <div className="scenery">
                 <span>
@@ -1009,12 +1018,17 @@ export default function MobileStudy() {
       <dialog ref={settings} aria-label="学习设置">
         <header>
           <h2>
-            学习设置 <small>· v3.0</small>
+            学习设置 <small>· v3.1</small>
           </h2>
           <button className="icon" aria-label="关闭" onClick={() => settings.current.close()}>
             <X />
           </button>
         </header>
+        <button className="option account-link" onClick={account}>
+          <Cloud size={20} />
+          云同步<small>{user ? sync.state : '未登录'}</small>
+          <ChevronRight size={18} />
+        </button>
         <h3>学习模式</h3>
         {(Object.keys(modes) as Mode[]).map((deck) => (
           <button
@@ -1083,7 +1097,7 @@ export default function MobileStudy() {
             go('backup');
           }}
         >
-          备份与恢复<small>仅存本机</small>
+          备份与恢复<small>{user ? '当前账号' : '仅存本机'}</small>
           <ChevronRight size={18} />
         </button>
         <p>

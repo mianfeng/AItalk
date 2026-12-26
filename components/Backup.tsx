@@ -1,9 +1,18 @@
 import React, { useState } from 'react';
 import { Download, Upload, Copy, Share2 } from 'lucide-react';
-import { activate, parseBackup, serialize } from '../services/studyStorage';
-import { storageKey, type Plan } from '../services/pocketStudy';
+import { parseBackup, serialize, type Snapshot } from '../services/studyStorage';
+import { type Plan } from '../services/pocketStudy';
 
-export function Backup({ plan, onRestore }: { plan: Plan; onRestore: (plan: Plan) => void }) {
+export function Backup({
+  plan,
+  connected,
+  onRestore,
+}: {
+  plan: Plan;
+  connected: boolean;
+  onRestore: (data: Snapshot) => Promise<void>;
+}) {
+  const [saving, setSaving] = useState(false);
   const [input, setInput] = useState('');
   const [note, setNote] = useState('');
   const [pending, setPending] = useState<ReturnType<typeof parseBackup> | null>(null);
@@ -42,23 +51,28 @@ export function Backup({ plan, onRestore }: { plan: Plan; onRestore: (plan: Plan
       setNote('备份不完整或格式错误。原记录未改动。');
     }
   }
-  function restore() {
-    if (!pending) return;
+  async function restore() {
+    if (!pending || saving) return;
+    setSaving(true);
     try {
-      localStorage.setItem(storageKey, JSON.stringify(pending));
-      onRestore(activate(pending));
+      await onRestore(pending);
       setPending(null);
       setInput('');
       setNote('恢复成功');
-    } catch {
-      setNote('未能写入备份，请检查浏览器存储空间。');
+    } catch (e) {
+      setNote('恢复失败。' + e.message);
+    } finally {
+      setSaving(false);
     }
   }
   return (
     <section className="backup">
       <div className="panel">
         <h2>备份学习记录</h2>
-        <p className="notes">词本、收藏、学习历史和未完成的组保存在本浏览器。清理数据或换机前请导出备份。</p>
+        <p className="notes">
+          {connected ? '备份当前登录账号的本机进度。' : '词本、收藏、学习历史和未完成的组保存在本浏览器。'}
+          清理数据或换机前请导出备份。
+        </p>
         <button className="primary" onClick={() => exportData('file')}>
           <Download size={19} />
           下载备份
@@ -111,13 +125,14 @@ export function Backup({ plan, onRestore }: { plan: Plan; onRestore: (plan: Plan
           <>
             <p className="notes">
               将用备份中的 {Object.keys(pending.plan.records).length} 个词、
-              {Object.keys(pending.plan.days).length} 天记录覆盖本机当前学习数据。请先备份。
+              {Object.keys(pending.plan.days).length} 天记录覆盖
+              {connected ? '此账号的云端与本机进度，其他设备也会更新' : '本机当前学习数据'}。请先备份。
             </p>
             <div className="controls">
-              <button className="plain" onClick={() => setPending(null)}>
+              <button className="plain" disabled={saving} onClick={() => setPending(null)}>
                 取消
               </button>
-              <button className="primary" onClick={restore}>
+              <button className="primary" disabled={saving} onClick={restore}>
                 确认覆盖
               </button>
             </div>
